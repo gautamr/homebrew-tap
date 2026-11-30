@@ -1,0 +1,174 @@
+name: update-formula
+
+# Keeps Formula/alz.rb in step with the latest final release of agent-layerz. The tap pulls: the
+# release workflow upstream holds no credential to this repository, and this workflow reads the
+# public release.
+#
+# 1. `verify` downloads the four archives of the release and refuses the run unless every archive
+#    matches its line in SHA256SUMS and has a build attestation from agent-layerz's release
+#    workflow for that tag (scripts/verify-release.sh). It has a read-only token.
+# 2. `commit` writes the formula from what `verify` accepted and commits it with this repository's
+#    own workflow token (scripts/render-formula.sh). It runs on the default branch only.
+#
+# The release assets, notes and tag name are untrusted input. The tag reaches the shell only through
+# `env:` and is checked to be v<semver> before it is used; nothing downloaded is unpacked, run or
+# evaluated here.
+#
+# Triggers:
+# - schedule: the latest final release (GitHub's "latest": no pre-release, no draft).
+# - workflow_dispatch: the same, or the release named in `tag` (a pre-release such as v0.2.0-rc.1
+#   can be tried that way). Started on a branch other than the default one, or with `publish` off,
+#   it verifies and shows the formula but commits nothing.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag of agent-layerz, for example v0.2.0-rc.1. Empty: the latest final release."
+        required: false
+        type: string
+      publish:
+        description: "Commit the formula to the default branch. Off: verify and show it only."
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One run at a time, and a run in progress is never cancelled halfway through a commit.
+concurrency:
+  group: update-formula
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: gautamr/agent-layerz
+
+jobs:
+  verify:
+    name: verify the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Check out the tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Choose and validate the release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          status=0
+          tag=$(scripts/resolve-tag.sh "$TAG_INPUT") || status=$?
+          case "$status" in
+            0)
+              echo "tag=$tag" >> "$GITHUB_OUTPUT"
+              echo "Release $tag"
+              ;;
+            2)
+              # No final release yet: nothing to package, and not a failure.
+              echo "::notice::agent-layerz has no final release yet, so there is nothing to package"
+              ;;
+            *) exit "$status" ;;
+          esac
+
+      - name: Download the archives and SHA256SUMS
+        if: steps.tag.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir "$RUNNER_TEMP/release" \
+            --pattern 'alz-*.tar.gz' --pattern SHA256SUMS
+
+      - name: Verify the SHA-256 sums and the attestations
+        if: steps.tag.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: scripts/verify-release.sh "$TAG" "$RUNNER_TEMP/release" "$RUNNER_TEMP/verified.txt"
+
+      - name: Render the formula and check its syntax
+        if: steps.tag.outputs.tag != ''
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          scripts/render-formula.sh "$TAG" "$RUNNER_TEMP/verified.txt" > "$RUNNER_TEMP/alz.rb"
+          ruby -c "$RUNNER_TEMP/alz.rb"
+          {
+            echo "### Formula for $TAG"
+            echo '```ruby'
+            cat "$RUNNER_TEMP/alz.rb"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the verified sums for the commit job
+        if: steps.tag.outputs.tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified
+          path: ${{ runner.temp }}/verified.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  commit:
+    name: commit the formula
+    needs: verify
+    # Only on the default branch, and not when a manual run turns `publish` off. (A comparison with
+    # `false` would also match the empty input of a scheduled run.)
+    if: >-
+      needs.verify.outputs.tag != ''
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && (github.event_name != 'workflow_dispatch' || inputs.publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # commit Formula/alz.rb with this repository's own token
+    steps:
+      # The token is not left in .git/config: the push step passes it to git through the
+      # environment of that one command.
+      - name: Check out the tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the verified sums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified
+          path: ${{ runner.temp }}/verified
+
+      # The formula is rendered again here from the verified sums (which render-formula.sh checks
+      # line by line), so the commit never takes a ready-made formula from another job.
+      - name: Write the formula and commit it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          mkdir -p Formula
+          scripts/render-formula.sh "$TAG" "$RUNNER_TEMP/verified/verified.txt" > Formula/alz.rb
+          git add Formula/alz.rb
+          if git diff --cached --quiet; then
+            echo "Formula/alz.rb already names $TAG: nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --message "chore(formula): alz ${TAG#v}" \
+            --message "From the release $TAG of $UPSTREAM_REPO: every archive matched SHA256SUMS and its build attestation."
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git push origin "HEAD:refs/heads/$BRANCH"
